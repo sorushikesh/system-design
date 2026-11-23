@@ -202,7 +202,7 @@
 
 ---
 
-### Networking Basics
+### Networking
 
 - [ ] **dns**
     - Resolution flow: browser → resolver → root → TLD → authoritative
