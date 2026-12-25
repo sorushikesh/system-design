@@ -1,236 +1,218 @@
 # Scalability
 
-**Level:** Java architect. **Versions used:** Java 25, Spring Boot 4.2,
-PostgreSQL, Kubernetes. Throughput and latency figures are examples, not
-benchmarks. Measure your own system before you decide.
-
 ------------------------------------------------------------------------
 
-## 1. Scalability as a Design Property
+## 1. Definition
 
-**Scalability is a system's ability to handle more load by adding resources,
-at an acceptable cost and without breaking its latency target.**
+**Scalability is the ability of a system to handle more load when more
+resources are added.**
 
-A claim such as "it scales" is incomplete. State it as a testable
-requirement:
-
-> Handle 5,000 requests per second with P99 below 300 ms, after losing one
-> availability zone, and grow to 10,000 by adding instances only.
+-   A scalability goal must be measurable.
+-   Example: 5,000 requests per second with P99 below 300 ms, even if one
+    zone fails.
+-   **P99** is the time within which 99% of requests finish. If P99 is
+    300 ms, only 1 in 100 requests is slower.
 
 ### Scalability vs performance
 
-| Aspect      | Performance                    | Scalability                             |
-|-------------|--------------------------------|-----------------------------------------|
-| Question    | How fast is it at this load?   | What does the next unit of load cost?   |
-| Measured by | Latency and throughput         | Throughput gained per added resource    |
-| Improved by | Better queries, code, caching  | Removing contention and shared state    |
+| Performance             | Scalability                        |
+|-------------------------|------------------------------------|
+| How fast is it now?     | What happens when load grows?      |
+| Fix: queries, code      | Fix: remove shared bottlenecks     |
 
-The two can conflict. An in-process cache is faster than Redis, but each
-instance then holds its own copy, which costs consistency as you scale out.
+### Types of growth
 
-### Dimensions of growth
+Each type of growth has a different limit and a different solution.
 
-Ask which one is growing, because each needs a different answer:
-
-| Dimension       | First thing to break      | Typical answer                     |
-|-----------------|---------------------------|------------------------------------|
-| Request rate    | App CPU, DB connections   | Stateless instances, caching       |
-| Data volume     | Index size, backup time   | Partitioning, archiving            |
-| Write rate      | Primary database          | Batching, then sharding            |
-| Tenants         | Noisy neighbours          | Quotas, isolated cells             |
-| Number of teams | Release coordination      | Clear modules, then services       |
+| What grows  | What breaks first         | Usual fix                   |
+|-------------|---------------------------|-----------------------------|
+| Requests    | App CPU, DB connections   | More servers, cache         |
+| Stored data | Big indexes, slow backups | Partition, archive old data |
+| Writes      | Main database             | Batch writes, then shard    |
+| Teams       | Releases block each other | Clear modules, then services |
 
 ------------------------------------------------------------------------
 
-## 2. Why Throughput Stops Growing
+## 2. Limits of Scaling
 
-**Amdahl's Law** says that work which cannot run in parallel limits the
-speedup. The **Universal Scalability Law (USL)** adds the cost of instances
-co-ordinating with each other.
+Two factors reduce the benefit of each added server:
+
+-   **Contention:** servers wait for the same resource, such as a lock or a
+    database row. Example: ten cooks sharing one stove.
+-   **Coherency:** servers spend time keeping each other up to date.
+    Example: ten cooks who often stop to discuss the order.
+
+![Throughput as servers are added](../../images/scalability-throughput-curve.png)
+
+-   **Linear scaling:** twice the servers do twice the work. This is rare in
+    practice.
+-   **Amdahl's Law:** includes contention only. The curve becomes flat.
+-   **Universal Scalability Law (USL):** includes contention and coherency.
+    The curve falls after a certain point.
 
 ``` text
-Amdahl:  C(N) = N / (1 + a(N - 1))
-USL:     C(N) = N / (1 + a(N - 1) + b x N(N - 1))
+Amdahl:  C = N / (1 + a(N - 1))
+USL:     C = N / (1 + a(N - 1) + b x N(N - 1))
 
-N = instances
-a = contention: waiting for something shared, such as a lock or hot row
-b = coherency: keeping instances in agreement, such as cache invalidation
+N = servers, a = contention, b = coherency
 ```
-
-![Throughput as instances are added](../../images/scalability-throughput-curve.png)
 
 With a = 0.03 and b = 0.0005:
 
-| Instances | Amdahl | USL   |
-|-----------|--------|-------|
-| 10        | 7.9x   | 7.6x  |
-| 20        | 12.7x  | 11.4x |
-| 44        | 19.2x  | 13.6x |
-| 80        | 23.7x  | 12.3x |
+| Servers | Amdahl | USL   |
+|---------|--------|-------|
+| 10      | 7.9x   | 7.6x  |
+| 20      | 12.7x  | 11.4x |
+| 44      | 19.2x  | 13.6x |
+| 80      | 23.7x  | 12.3x |
 
-**Design consequences**
-
--   Contention gives diminishing returns. Coherency makes the system
-    **slower** as you add instances. Here, instance 45 is a loss.
--   Broadcasting to every instance is a coherency cost. Prefer expiry times
-    or partitioned ownership.
--   Fit the curve from load tests at several sizes, such as 1, 2, 4, 8 and
-    16 instances. Treat the prediction as a guide, not a guarantee.
+-   In this example, throughput falls when more than 44 servers are used.
+-   The limit is found by load testing with 1, 2, 4, 8 and 16 servers.
 
 ------------------------------------------------------------------------
 
-## 3. Finding the Bottleneck
+## 3. Bottlenecks
 
-A **bottleneck is the resource that reaches its limit first and so caps the
-whole system**.
+**A bottleneck is the resource that reaches its limit first.** It limits the
+throughput of the whole system.
 
 ![Database bottleneck](../../images/scalability-bottleneck.png)
 
-| Resource | Signal                                | Typical cause in Java systems             |
-|----------|---------------------------------------|-------------------------------------------|
-| CPU      | High usage, run queue, throttling     | JSON, TLS, encryption, GC                 |
-| Memory   | Frequent GC, container killed         | Unbounded caches, large result sets       |
-| I/O      | Disk wait, slow queries               | Missing index, N+1 queries                |
-| Network  | Bandwidth limit, retransmits          | Large payloads, chatty service calls      |
-| Pools    | Threads waiting while CPU is low      | Slow dependency, small connection pool    |
-| Locks    | Throughput flat as load rises         | Hot row, `synchronized` around I/O        |
+| Resource | Sign                       | Common cause in Java             |
+|----------|----------------------------|----------------------------------|
+| CPU      | High CPU                   | JSON, encryption, GC             |
+| Memory   | GC runs often, container killed | Cache with no size limit    |
+| Disk     | Slow queries               | Missing index, N+1 queries       |
+| Network  | Slow transfers             | Big responses, too many calls    |
+| Pools    | Threads waiting, CPU low   | Slow database or API             |
+| Locks    | More load, same throughput | Many updates to one row          |
 
-### Little's Law sizes the pools
+### Little's Law
+
+Little's Law gives the number of requests inside a system at one time.
 
 ``` text
-L = lambda x W
-concurrent requests = arrival rate x time in system
+requests in progress = requests per second x time per request
 ```
 
-At 5,000 requests per second and 80 ms, the system holds
-5,000 x 0.080 = **400 requests** at any moment.
+-   5,000 x 0.080 s = **400 requests in progress**.
+-   Tomcat uses up to 200 threads by default. The time per request decides
+    how many requests these threads can handle:
+    -   80 ms: up to 2,500 requests per second
+    -   2 s: only 100 requests per second
+-   A slow database can therefore stop an application while its CPU usage
+    stays low. Autoscaling based on CPU does not detect this.
 
-The same law explains sudden collapse. Tomcat uses up to 200 worker threads
-by default:
+### Utilisation and response time
 
-| Average time | Maximum per instance (200 threads) |
-|--------------|------------------------------------|
-| 80 ms        | 2,500 requests per second          |
-| 2 seconds    | 100 requests per second            |
+Response time rises quickly as a server becomes busy.
 
-A slow dependency cut capacity by 96%, and CPU stayed low the whole time.
-Autoscaling on CPU would not react.
+| How busy | Response time compared with idle |
+|----------|----------------------------------|
+| 50%      | 2x                               |
+| 80%      | 5x                               |
+| 90%      | 10x                              |
 
-### Keep headroom
-
-Waiting time rises sharply near full use. In a simple single-server queue
-(M/M/1), time in system is service time / (1 - utilisation):
-
-| Utilisation | Time compared with an idle system |
-|-------------|-----------------------------------|
-| 50%         | 2x                                |
-| 80%         | 5x                                |
-| 90%         | 10x                               |
-
-Real systems have many servers and behave better than this, but the shape is
-the same. This is why 60% to 70% is a sensible CPU target.
+-   These values come from a simple queue model (M/M/1). Real systems perform
+    better, but follow the same pattern.
+-   A common CPU target is 60% to 70%.
 
 ------------------------------------------------------------------------
 
-## 4. Choosing How to Scale
+## 4. Vertical and Horizontal Scaling
+
+-   **Vertical scaling (scale up):** using a bigger server.
+-   **Horizontal scaling (scale out):** using more servers.
 
 ![Vertical vs horizontal scaling](../../images/vertical-vs-horizontal-scaling.png)
 
-| Aspect        | Scale up                          | Scale out                                  |
-|---------------|-----------------------------------|--------------------------------------------|
-| Limit         | Largest machine available         | Contention and coherency                   |
-| Failure       | One machine takes everything down | Lose 1/N of capacity                       |
-| Cost          | Steeper for the largest machines  | Close to linear, plus platform work        |
-| Team effort   | Low                               | Needs automation, tracing, shared state    |
-| Reversibility | Easy                              | Easy if stateless, hard once data is split |
-| Best for      | Primary database, early stage     | Stateless services                         |
+|              | Scale up (bigger server) | Scale out (more servers)        |
+|--------------|--------------------------|---------------------------------|
+| Limit        | Biggest server available | Shared parts, like the database |
+| If one fails | Everything stops         | Others continue                 |
+| Effort       | Low                      | Shared state, automation        |
+| Best for     | Database, small systems  | Stateless app servers           |
 
-### Order of preference
+### Order of scaling steps
 
-Take the cheapest and most reversible step that meets the requirement:
+The cheapest steps that are easiest to undo come first:
 
-1.  **Remove work:** fix queries, add indexes, batch calls.
-2.  **Avoid repeated work:** CDN, HTTP caching, Redis.
-3.  **Defer work:** move slow tasks to a queue.
-4.  **Scale up** the constrained part, often the database.
-5.  **Scale out** the stateless tier.
-6.  **Add read replicas**, if the business accepts replication lag.
-7.  **Partition by function**, giving a module its own database.
-8.  **Shard**, when writes or data no longer fit on one primary.
+1.  Do less work: fix queries, add indexes
+2.  Reuse work: CDN, Redis cache
+3.  Do it later: queue
+4.  Scale up the full part, often the database
+5.  Scale out the app servers
+6.  Read replicas (data can be slightly old)
+7.  Separate database per module
+8.  Sharding: last option
 
-Steps 1 to 5 can be undone in days. Step 8 can take months to undo, and it
-costs you cross-shard joins, transactions and unique constraints.
+**Sharding** splits the data of one database across many databases. It is very
+hard to undo. Simple joins, transactions and unique checks no longer work
+across shards.
 
-### When not to scale out
+### When horizontal scaling does not help
 
--   The bottleneck is downstream. More instances add pressure to it.
--   One machine meets the target with headroom, and the business accepts the
-    recovery time.
--   The work is strictly ordered and cannot be partitioned.
+-   The database is the bottleneck. More servers increase its load.
+-   One server is enough, and a short outage is acceptable.
+-   The work must run strictly in order, one item at a time.
 
 ------------------------------------------------------------------------
 
 ## 5. Stateless Design
 
-A **stateless instance keeps nothing between requests that another instance
-would need**. The state moves to a store that is built to manage it.
+**A stateless server does not store data that another server needs for the
+next request.** The data is kept in a shared store.
 
 ![Stateful vs stateless servers](../../images/stateful-vs-stateless-servers.png)
 
-Statelessness makes instances replaceable. That is what makes autoscaling,
-rolling deployments and zone failover safe.
+Any server can then be added, removed or restarted safely.
 
-### Where should the session live?
+### Session storage
 
-| Option               | Strength                       | Cost                                         |
-|----------------------|--------------------------------|----------------------------------------------|
-| Sticky sessions      | No code change                 | Sessions lost with the instance, uneven load |
-| Redis session        | Instant logout, small cookie   | A network call, and Redis becomes critical   |
-| Signed token (JWT)   | No lookup, no shared store     | Hard to revoke before expiry, larger request |
-| Short token + refresh | Limits the revocation gap     | More complex client and auth service         |
+| Option          | Good                     | Bad                              |
+|-----------------|--------------------------|----------------------------------|
+| Sticky sessions | No code change           | Server dies, users logged out    |
+| Redis           | Logout works at once     | App depends on Redis             |
+| JWT             | No shared storage        | Hard to cancel before it expires |
 
-**Default choice:** Redis sessions for a browser application that needs
-reliable logout. Short-lived tokens for APIs called by several services.
+-   Redis suits websites that need instant logout.
+-   Short-lived tokens suit APIs used by many services.
 
-### Hidden state to look for
+### Problems with more than one server
 
-| State                     | Problem with many instances        | Fix                                       |
-|---------------------------|------------------------------------|-------------------------------------------|
-| `@Scheduled` job          | Runs on every instance             | ShedLock, or a job run by the platform    |
-| `synchronized` or `ReentrantLock` | Protects one JVM only      | Unique constraint, row lock, version column |
-| In-memory cache           | Instances disagree                 | Short expiry, or Redis                    |
-| In-memory rate limiter    | Real limit is N times larger       | Limit at the gateway or in Redis          |
-| Files on local disk       | Missing on other instances         | Object storage                            |
-| In-memory event or queue  | Lost on restart                    | Transactional outbox and a broker         |
+| Code                  | Problem                      | Fix                            |
+|-----------------------|------------------------------|--------------------------------|
+| `@Scheduled`          | Runs on every server         | ShedLock                       |
+| `synchronized`        | Works in one JVM only        | Unique constraint, DB row lock |
+| Cache in memory       | Servers show different data  | Short expiry, or Redis         |
+| Rate limit in memory  | Real limit is N times higher | Gateway or Redis               |
+| Files on local disk   | Other servers cannot see them | S3                            |
+| Queue in memory       | Lost on restart              | Kafka, RabbitMQ                |
 
-Prefer database constraints to distributed locks when correctness matters. A
-lock with an expiry can be lost while its owner is paused by GC. Make the
-operation idempotent, or use a fencing token.
+-   For important data, a database constraint is safer than a shared lock,
+    because a lock can expire while its server is paused.
+-   An **idempotent** operation gives the same result when it runs twice.
+    Repeated work should be idempotent.
 
 ------------------------------------------------------------------------
 
-## 6. Java and Spring Boot in Production
+## 6. Java and Spring Boot
 
-### 6.1 Virtual threads move the limit
+### Virtual threads
 
-Virtual threads make waiting cheap. They do not add CPU, database
-connections or downstream capacity.
+**Virtual threads are lightweight Java threads that make waiting cheap.**
 
-| Concern              | Platform threads              | Virtual threads                          |
-|----------------------|-------------------------------|------------------------------------------|
-| Limit on concurrency | Tomcat's 200 worker threads   | None by default, so you must add one     |
-| Best for             | CPU-heavy work                | Requests that mostly wait on I/O         |
-| Under a slow database | Requests queue at Tomcat     | Requests pile up at the connection pool  |
-
-The 200-thread limit was also accidental protection. When you remove it,
-add an explicit limit:
+-   They suit database and API calls, not heavy CPU work.
+-   They do not add CPU or database connections.
+-   Tomcat's limit of 200 threads also protects the database. Virtual threads
+    remove this limit, so a separate limit is needed:
 
 ``` java
 private final Semaphore permits = new Semaphore(50);
 
 Quote fetchQuote(String id) {
     if (!permits.tryAcquire()) {
-        throw new ServiceBusyException(); // mapped to HTTP 503
+        throw new ServiceBusyException(); // return HTTP 503
     }
     try {
         return pricingClient.quote(id);
@@ -240,29 +222,27 @@ Quote fetchQuote(String id) {
 }
 ```
 
-Before Java 24, a virtual thread that blocked inside `synchronized` pinned
-its carrier thread. JEP 491 removed nearly all of these cases in Java 24.
-On Java 21, check libraries for this before you enable virtual threads.
+-   Before Java 24, waiting inside `synchronized` could block the real thread
+    too. Java 24 fixed almost all of this.
 
-### 6.2 The connection pool equation
+### Database connections
 
 ``` text
-(max instances + deployment surge) x pool size <= usable DB connections
+(servers + extra servers during deployment) x pool size < DB limit
 ```
 
-HikariCP defaults to 10 connections per instance. PostgreSQL normally
-defaults to `max_connections = 100`, with a few reserved for superusers. So
-the defaults can already fail at 10 instances.
+-   HikariCP default: 10 per server. PostgreSQL default: usually 100 total,
+    a few kept for admins.
+-   With these defaults, 10 servers can use all the connections.
+-   Solutions, in order: short transactions, smaller pools, then PgBouncer.
+    PgBouncer lets many application connections share a few database
+    connections.
+-   An API call inside `@Transactional` holds a connection without using it,
+    and should be avoided.
 
-Raising `max_connections` is rarely the best answer, because each connection
-costs memory and too many active queries compete for the same CPU. Shorten
-transactions, shrink the pools, and then consider PgBouncer. In transaction
-pooling mode, check that your use of session features still works.
+### Settings
 
-Never hold a connection during a remote call. A 200 ms HTTP call inside
-`@Transactional` keeps the connection busy for all of that time.
-
-### 6.3 Configuration
+The defaults shown are for Spring Boot 4.2.
 
 ``` yaml
 spring:
@@ -283,246 +263,234 @@ spring:
     timeout-per-shutdown-phase: 20s   # default: 30s
 ```
 
--   Spring Boot 4 uses `spring-boot-starter-session-data-redis` for sessions.
-    Spring Boot 3 uses `spring-session-data-redis` with
-    `spring-boot-starter-data-redis`.
--   A 30-second wait for a connection is too long when users give up after a
-    few seconds. Fail early instead.
--   Graceful shutdown is on by default. The platform's termination period
-    must be longer than the shutdown timeout.
+-   Redis sessions in Boot 4: `spring-boot-starter-session-data-redis`.
+-   In Boot 3: `spring-session-data-redis` + `spring-boot-starter-data-redis`.
+-   A 30-second wait for a connection is too long for users. A short timeout,
+    such as 2 seconds, fails early.
+-   Kubernetes stop time must be longer than the shutdown timeout.
 
-### 6.4 JVM in containers
+### Java in containers
 
--   The JVM uses 25% of container memory for the heap by default. In a 2 GB
-    container that is about 512 MB. Set `-XX:MaxRAMPercentage` on purpose,
-    and leave room for metaspace, threads and direct buffers.
--   Fewer large instances share caches and compiled code better. Many small
-    instances reduce the impact of a failure. Load test two sizes.
--   A new instance is slow until the JIT compiler warms up. Delay readiness
-    until it can take real traffic, or raise its share gradually.
--   CPU limits can throttle GC and JIT threads and create latency spikes.
-    Watch throttling, not only average CPU.
+-   Heap is only 25% of container memory by default. 2 GB container = about
+    512 MB heap.
+-   Change it with `-XX:MaxRAMPercentage`, but leave memory for threads and
+    other uses.
+-   A new server is slow at first, because the JIT compiler is still
+    optimising the code. It should receive traffic only when it is ready.
+-   Strict CPU limits can pause the application. This is called CPU
+    throttling.
 
-### 6.5 Autoscaling
+### Autoscaling
 
-Kubernetes calculates:
+**Autoscaling changes the number of servers automatically as load changes.**
+Kubernetes uses this formula:
 
 ``` text
-desired = ceil(current replicas x current metric / target metric)
+new count = round up (current count x current value / target value)
 ```
 
-With 13 replicas at 90% CPU and a 60% target: ceil(13 x 90 / 60) = **20**.
-
--   Autoscaling is reactive. Metric delay, node start and JVM warm-up add up
-    to minutes, so headroom must absorb the first part of a spike.
--   For known peaks such as dinner time, scale on a schedule beforehand.
--   For I/O-heavy services, scale on concurrent requests or queue length
-    rather than CPU.
--   The maximum replica count must respect the connection pool equation.
--   Scale-down waits through a 300-second stabilisation window by default,
-    which prevents flapping.
+-   13 servers at 90%, target 60%: 13 x 90 / 60 = 19.5, so **20**.
+-   New servers can take minutes to start, so spare capacity is still needed.
+-   For a known peak, such as dinner time, servers are added in advance.
+-   Applications that mostly wait should scale on requests in progress, not
+    CPU.
+-   The maximum number of servers must fit the database connection limit.
 
 ------------------------------------------------------------------------
 
-## 7. Failure Modes
+## 7. Failure Cases
 
-Scaling out creates new ways to fail. The most dangerous is a loop that
-feeds itself.
+Overload can grow by itself, because failed requests are retried and add more
+load.
 
 ![Overload loop](../../images/scalability-overload-loop.png)
 
-If three layers each make up to three attempts, one user request can become
-3 x 3 x 3 = **27 calls** to the database. The system can stay down even
-after the original cause has gone.
+-   **Retry growth:** three layers with three tries each can turn one request
+    into 3 x 3 x 3 = **27 database calls**. Retries belong in one layer only.
+-   **Load shedding:** rejecting some requests early so that the rest succeed.
+-   **Circuit breaker:** a control that stops calls to a failing service for
+    a short time.
 
-| Failure                    | Spread                             | Detect                         | Contain and recover                           |
-|----------------------------|------------------------------------|--------------------------------|-----------------------------------------------|
-| One instance dies          | 1/N of requests in flight          | Health checks                  | Load balancer removes it, retry safe calls    |
-| Zone lost                  | A third of capacity                | Zone error rate                | Enough capacity in the other zones            |
-| Cache lost                 | Database load jumps                | Hit rate, DB queries           | Limit DB concurrency, serve stale, warm up    |
-| Database slow              | Every instance                     | Pool wait time                 | Timeouts, load shedding, circuit breaker      |
-| Database primary fails     | All writes                         | Replication and health alerts  | Fail over, clients reconnect with jitter      |
-| Health check includes the DB | All instances removed together   | Ready instances drop to zero   | Keep shared dependencies out of liveness      |
+| Problem           | Result                | Detection               | Solution                        |
+|-------------------|-----------------------|-------------------------|---------------------------------|
+| One server dies   | A few requests fail   | Health check            | Load balancer removes it        |
+| One zone fails    | A third of servers lost | Errors from that zone | Enough servers in other zones   |
+| Cache lost        | DB much busier        | Hit rate drops          | Limit DB calls, refill slowly   |
+| DB slow           | All servers slow      | Waiting for connections | Short timeouts, load shedding   |
+| Main DB fails     | No writes             | DB alerts               | Switch to standby               |
+| Liveness checks DB | All servers restart together | Ready count drops to 0 | Keep DB out of liveness |
 
-To limit the spread further, split users into **cells**, each with its own
-instances and data. One bad deployment or tenant then affects one cell. The
-cost is routing, duplicated infrastructure and harder reporting.
+-   **Cells:** groups of users with their own servers and data. A failure in
+    one cell does not affect the others. Cells cost more, so they suit very
+    large systems.
 
 ------------------------------------------------------------------------
 
 ## 8. Operations
 
-### What to watch
+### Monitoring
 
-| Area      | Metric                                   | Example alert                            |
-|-----------|------------------------------------------|------------------------------------------|
-| Users     | P99 latency, error rate                  | SLO error budget burning too fast        |
-| Pool      | `hikaricp.connections.pending`           | Above 0 for 2 minutes                    |
-| JVM       | GC pause time, heap after GC             | Heap after GC keeps rising               |
-| Capacity  | Requests per second per instance         | Above 80% of the load-tested limit       |
-| Cache     | Hit rate                                 | Falls 10 points below normal             |
-| Database  | Active connections, replication lag      | Above 80% of usable connections          |
-| Cost      | Cost per 1,000 orders                    | Rises while traffic is flat              |
+| Area     | Measure                        | Alert example               |
+|----------|--------------------------------|-----------------------------|
+| Users    | P99, error rate                | Worse than the goal         |
+| Pool     | `hikaricp.connections.pending` | Above 0 for 2 minutes       |
+| Memory   | Heap after GC                  | Keeps growing               |
+| Cache    | Hit rate                       | 10 points below normal      |
+| Database | Connections in use             | Above 80% of the limit      |
+| Cost     | Cost per 1,000 orders          | Rises but traffic does not  |
 
 ### Security
 
--   More instances mean more places that hold secrets. Use short-lived
-    credentials from a secret manager.
--   Redis now holds sessions. Require authentication, TLS and a private
-    network.
--   Autoscaling can turn an attack into a large bill. Apply rate limits at
-    the edge and a maximum instance count.
+-   Passwords belong in a secret manager, not on each server.
+-   Redis holds login sessions, so it needs a password, encryption and a
+    private network.
+-   An attack can make autoscaling add many servers and raise the cost. A rate
+    limit and a maximum number of servers prevent this.
 
-### Moving from one instance to many
+### Moving from one server to many
 
-| Step                                   | Check                               | Roll back by                    |
-|----------------------------------------|-------------------------------------|---------------------------------|
-| 1. Load test and record a baseline     | Bottleneck is known                 | Not needed                      |
-| 2. Move files, jobs and locks out      | Two instances pass tests in staging | Feature flag                    |
-| 3. Move sessions to Redis              | Users stay logged in after restart  | Old version, users log in again |
-| 4. Run two instances                   | No errors when one is stopped       | Return to one instance          |
-| 5. Reduce pools, set replica limits    | Connections stay in budget          | Previous configuration          |
-| 6. Enable autoscaling                  | Load test and zone-loss test pass   | Fixed replica count             |
+| Step                       | Check                          | Undo                     |
+|----------------------------|--------------------------------|--------------------------|
+| 1. Load test               | Bottleneck is known            | -                        |
+| 2. Move files, jobs, locks | Two servers work in testing    | Feature flag             |
+| 3. Sessions to Redis       | Still logged in after restart  | Old version, login again |
+| 4. Run two servers         | Stop one, no errors            | Back to one              |
+| 5. Set pools and limits    | Connections below the limit    | Old settings             |
+| 6. Autoscaling on          | Load test passes               | Fixed count              |
 
-Old and new versions run together during a rolling deployment. Database and
-session changes must therefore work with both.
+Old and new versions run together during a deployment, so database changes
+must work with both.
 
 ------------------------------------------------------------------------
 
-## 9. Worked Scenario: Priya's Food Ordering Platform
+## 9. Example: Priya's Food Ordering App
 
-### Requirements
+**Needs**
 
--   2 million daily users, about 20 requests each
--   300,000 orders a day, 40% of them in a two-hour dinner peak
--   P99 below 300 ms, and it must survive the loss of one zone
--   Team of 12 developers, one Spring Boot application, one PostgreSQL
-    database
+-   2 million users a day, 20 requests each
+-   300,000 orders a day, 40% in a two-hour dinner period
+-   P99 below 300 ms, must survive one of three zones failing
+-   Today: 12 developers, one Spring Boot app, one PostgreSQL
 
-### Estimates
+**Load**
 
-| Item                  | Calculation                        | Result                |
-|-----------------------|------------------------------------|-----------------------|
-| Average load          | 2,000,000 x 20 / 86,400            | About 463 per second  |
-| Peak load             | 10 x average, rounded up           | 5,000 per second      |
-| Peak orders           | 300,000 x 40% / 7,200              | About 17 per second   |
-| Orders with 3x burst  | 17 x 3                             | About 50 per second   |
-| Instances needed      | 5,000 / 400 each, at 60% CPU       | 13                    |
-| With one zone lost    | 13 across 2 zones is 7 per zone    | 21 across 3 zones     |
+-   Average: 2,000,000 x 20 / 86,400 = 463 per second
+-   Peak: about 10x, so 5,000 per second
+-   Dinner orders: 300,000 x 40% / 7,200 = 17 per second
+-   Sudden rush: 17 x 3 = about 50 orders per second
 
-**Database load**, assuming 2 queries per request and 5 ms per query:
+**Servers**
 
-| Case                 | Queries per second | Busy connections (Little's Law) |
-|----------------------|--------------------|---------------------------------|
-| No cache             | 10,000             | 10,000 x 0.005 = 50             |
-| Cache answers 80%    | 2,000              | 2,000 x 0.005 = 10              |
+-   One server handles 400 per second at 60% CPU (example load test)
+-   5,000 / 400 = 12.5, so 13 servers
+-   If one zone fails, the other two need 13, so 7 per zone
+-   7 x 3 zones = **21 servers**
 
-**Connections:** the default pool needs 21 x 10 = 210, which is too many. A
-pool of 4 needs 84. Kubernetes' default 25% surge adds 6 instances, giving
-27 x 4 = 108, which is still too many. Limiting the surge to 2 gives
-23 x 4 = **92**.
+**Database** (2 queries per request, 5 ms each)
 
-### Options
+-   No cache: 10,000 queries x 0.005 = 50 connections in use
+-   Cache handles 80%: 2,000 x 0.005 = 10 in use
 
-| Option                                 | Benefit                         | Problem                                       |
-|----------------------------------------|---------------------------------|-----------------------------------------------|
-| A. One larger server                   | Least work                      | Does not survive a zone loss                  |
-| B. Stateless monolith, Redis, one primary | Meets the target, easy to undo | Database is still the limit for writes        |
-| C. Microservices and sharding          | Highest ceiling                 | Months of work for only 50 orders per second  |
+**Connections** (limit 100)
 
-### Decision: option B
+| Setup                                | Total        | Fits |
+|--------------------------------------|--------------|------|
+| 21 servers, pool 10                  | 210          | No  |
+| 21 servers, pool 4                   | 84           | Yes |
+| + 6 during deployment (25% default)  | 27 x 4 = 108 | No  |
+| + only 2 during deployment           | 23 x 4 = 92  | Yes |
+
+**Options**
+
+| Option                        | Good                | Bad                             |
+|-------------------------------|---------------------|---------------------------------|
+| A. One bigger server          | Little work         | Zone fails, everything stops    |
+| B. Many copies + Redis        | Meets goal, easy to undo | One DB for all writes      |
+| C. Microservices + sharding   | Grows the most      | Months of work for 50 orders/s  |
+
+**Decision: B**
 
 ![Worked architecture](../../images/scalability-worked-architecture.png)
 
-The load is mostly reads, and 50 orders per second is small for one
-PostgreSQL primary. Sharding would solve a problem Priya does not have.
+**Reason:** most requests read menus, which a cache handles well. A load of 50
+orders per second is small for PostgreSQL, so sharding is not needed.
 
-### Consequences
+**Trade-offs**
 
--   Redis becomes critical, so it needs a replica and automatic failover.
--   If the menu cache is lost, 50 connections are busy. After a zone loss
-    only 14 x 4 = 56 exist, so losing both together leaves almost no
-    headroom. The platform must shed low-priority traffic then.
--   The connection budget allows 24 instances at most, including surge.
-    Growing further needs PgBouncer first.
--   Menus may be up to 60 seconds old. The price is checked again when the
-    order is placed.
+-   Redis is critical now, needs a replica.
+-   Zone **and** cache fail together: 14 x 4 = 56 connections, 50 in use.
+    Very tight, so reject less important requests.
+-   Max 24 servers including deployment extras. After that, PgBouncer.
+-   Menu can be 60 seconds old, so check the price again when ordering.
 
-### Revisit the decision when
+**Review the decision when**
 
--   Peak traffic passes 8,000 requests per second
--   The primary stays above 60% CPU at peak after query tuning
--   Teams regularly block each other's releases
+-   peak goes above 8,000 per second
+-   DB stays above 60% CPU after fixing slow queries
+-   teams keep waiting for each other to release
 
 ------------------------------------------------------------------------
 
-## 10. Common Mistakes
+## 10. Mistakes to Avoid
 
--   Scaling out before finding the bottleneck.
--   Setting the autoscaler maximum without checking database connections.
--   Forgetting deployment surge in the connection budget.
--   Enabling virtual threads without limiting concurrency elsewhere.
--   Retrying in every layer.
--   Sizing for normal traffic but not for a lost zone or an empty cache.
--   Choosing sharding or microservices for a load that one primary can
-    handle.
--   Load testing with a small dataset or a cache that is always warm.
+-   Adding servers before finding the bottleneck
+-   Forgetting the DB connection limit
+-   Forgetting extra servers during deployment
+-   Virtual threads without a limit
+-   Retries in every layer
+-   Planning for a normal day only, not a failed zone or empty cache
+-   Sharding or microservices too early
+-   Load testing with very little data
 
 ------------------------------------------------------------------------
 
 ## 11. Quick Revision
 
--   **Scalability** is about the cost of the next unit of load.
--   **Contention** flattens the curve. **Coherency** bends it down.
--   **Little's Law** (L = lambda x W) sizes threads and connections.
--   **Order:** remove, cache, defer, scale up, scale out, replicate, split,
-    shard.
--   **Stateless** instances are replaceable instances.
--   **Virtual threads** move the bottleneck, they do not remove it.
--   **Pool equation:** (instances + surge) x pool size must fit the
-    database.
--   **Plan capacity** for failure, not for a normal day.
+-   **Scalability:** more load handled by adding resources.
+-   **Bottleneck:** the resource that reaches its limit first.
+-   **Contention** makes the curve flat. **Coherency** makes it fall.
+-   **Little's Law:** requests in progress = rate x time.
+-   **Order of steps:** reduce work, cache, queue, scale up, scale out,
+    replicas, separate databases, sharding.
+-   **Stateless:** any server can handle any request.
+-   **Virtual threads:** cheap waiting, but no extra connections.
+-   **Connections:** (servers + extra servers) x pool size < database limit.
+-   **Capacity** is planned for failure, not for a normal day.
 
 ------------------------------------------------------------------------
 
-## 12. Architect Interview Questions
+## 12. Interview Questions
 
-1.  After Meera's team enables virtual threads, CPU is low but P99 rises
-    from 200 ms to 25 seconds at peak. What happened, and what would you
-    change?
-2.  A load test gives 1,000 requests per second on 2 instances, 1,800 on 4
-    and 1,700 on 8. What does this suggest, and what do you investigate?
-3.  The product owner wants to shard now, "to be ready for growth". The
-    primary runs at 30% CPU. How do you respond?
-4.  Redis holds both sessions and the menu cache. What are the risks, and
-    how would you change the design?
-5.  How do you choose the autoscaler's minimum and maximum?
+1.  After virtual threads are enabled, CPU stays low but P99 rises from 200 ms
+    to 25 seconds at peak. What is the likely cause?
+2.  A load test gives 1,000 requests per second on 2 servers, 1,800 on 4 and
+    1,700 on 8. What does this show?
+3.  A product owner asks for sharding while the database is at 30% CPU. What
+    is a suitable response?
+4.  What are the risks of one Redis server for both sessions and the menu
+    cache?
+5.  How are the minimum and maximum number of servers chosen for
+    autoscaling?
 
 <details>
 <summary>Answers</summary>
 
-1.  Requests are probably waiting for database connections. Tomcat's thread
-    limit used to hold back the load, and now far more requests reach the
-    pool and wait up to HikariCP's 30-second default. Confirm it with the
-    pending connections metric. Limit concurrency, shorten the connection
-    timeout, reject early with 503, and reduce the time each request holds a
-    connection.
-2.  Throughput falls between 4 and 8 instances, so something shared gets
-    worse with size: a coherency cost, or an overloaded database. Compare
-    database CPU, lock waits, connection counts and invalidation traffic in
-    each run. First check that the load generator was not the limit.
-3.  Ask for the growth forecast and work out when the primary would reach
-    its limit. Explain the cost: cross-shard queries, lost constraints and a
-    move that is hard to reverse. Offer cheaper steps first, agree on a
-    trigger such as 60% CPU, and keep the option open by choosing a good
-    partition key now.
-4.  They need different treatment. A cache may evict entries, but evicting a
-    session logs a user out. A burst of menu traffic can also harm logins.
-    Use separate Redis deployments, with eviction for the cache, and
-    replication and no eviction for sessions.
-5.  The minimum must carry normal load with one zone lost, plus the growth
-    that arrives while new instances start. The maximum is the smallest of
-    the database connection limit, the capacity of other dependencies and
-    the budget. Include deployment surge, then prove both with a load test.
+1.  Requests are probably waiting for database connections. The limit of 200
+    threads no longer applies, and each request can wait up to 30 seconds. The
+    pending connections metric confirms this. The solution is a concurrency
+    limit, a shorter timeout and an early 503 response.
+2.  Throughput falls from 4 to 8 servers, so a shared resource is getting
+    worse. The load test tool is checked first, then database CPU, locks and
+    connections.
+3.  The expected growth shows when the database will be full. Sharding is hard
+    to undo, so cheaper steps come first. A trigger, such as 60% CPU, decides
+    when to review it.
+4.  A full Redis server can delete old items. This is safe for a cache, but
+    deleting a session logs a user out. Heavy menu traffic can also slow down
+    logins. Two separate Redis servers solve both problems.
+5.  The minimum covers normal traffic with one zone down, plus spare capacity
+    while new servers start. The maximum is the lowest of the database
+    connection limit, the limits of other services and the budget. Extra
+    servers during a deployment are included.
 
 </details>
